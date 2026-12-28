@@ -1351,17 +1351,40 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
         session_id: str,
         *,
         ref_create_time_ms: int | None,
+        ref_message_id: str | None = None,
     ) -> tuple[WeixinOCRecentMessage | None, dict[str, Any] | None]:
-        if not session_id or ref_create_time_ms is None:
+        if not session_id or (ref_message_id is None and ref_create_time_ms is None):
             return None, None
 
-        best_match: WeixinOCRecentMessage | None = None
-        best_distance: int | None = None
         self._prune_recent_message_caches()
         cache_entry = self._recent_messages.get(session_id)
         if cache_entry is None:
             return None, None
 
+        # A matching ID is stronger evidence than proximity, even when the
+        # reference timestamp is missing or a different message is nearer.
+        if ref_message_id:
+            for candidate in reversed(cache_entry.messages):
+                if candidate.message_id == ref_message_id:
+                    return candidate, {
+                        "matched": True,
+                        "strategy": "exact-message-id",
+                        "ref_create_time_ms": ref_create_time_ms,
+                        "matched_message_id": candidate.message_id,
+                        "matched_kind": candidate.message_kind,
+                        "distance_ms": (
+                            abs(candidate.timestamp_ms - ref_create_time_ms)
+                            if ref_create_time_ms is not None
+                            else None
+                        ),
+                        "confidence": 1.0,
+                    }
+
+        if ref_create_time_ms is None:
+            return None, None
+
+        best_match: WeixinOCRecentMessage | None = None
+        best_distance: int | None = None
         for candidate in cache_entry.messages:
             distance = abs(candidate.timestamp_ms - ref_create_time_ms)
             if distance > self.REPLY_MATCH_WINDOW_MS:
@@ -1410,6 +1433,10 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
         metadata.quoted_item_type = quoted_item_type
         metadata.reply_kind = self._item_type_to_kind(quoted_item_type)
 
+        ref_message_id = (
+            str(message_item.get("message_id") or message_item.get("msg_id") or "")
+            or None
+        )
         ref_create_time_ms_raw = message_item.get("create_time_ms")
         try:
             ref_create_time_ms = (
@@ -1445,6 +1472,7 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
             matched_message, matched_reply_to = self._match_recent_reply(
                 session_id,
                 ref_create_time_ms=ref_create_time_ms,
+                ref_message_id=ref_message_id,
             )
             if matched_message is not None:
                 quoted_components = list(matched_message.components)
@@ -1461,11 +1489,8 @@ class WeixinOCAdapter(StatefulPlatform[WeixinOCAccountState]):
         reply_message_id = (
             matched_message.message_id
             if matched_message is not None
-            else str(
-                message_item.get("message_id")
-                or message_item.get("msg_id")
-                or f"weixin_oc_ref_{ref_create_time_ms or uuid.uuid4().hex}"
-            )
+            else ref_message_id
+            or f"weixin_oc_ref_{ref_create_time_ms or uuid.uuid4().hex}"
         )
         quoted_sender_id_raw = str(message_item.get("from_user_id") or "unknown")
         reply_sender_id_raw = (
